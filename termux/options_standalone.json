@@ -1,0 +1,41 @@
+{
+  "serial_mode": "serial",
+  "entrance_mode": "off",
+  "wallpad_mode": "on",
+  "intercom_mode": "off",
+  "serial": {
+    "port": "/dev/ttyUSB0",
+    "baudrate": 9600,
+    "bytesize": 8,
+    "parity": "E",
+    "stopbits": 1
+  },
+  "socket": {
+    "address": "192.168.0.x",
+    "port": 8899
+  },
+  "mqtt": {
+    "server": "192.168.0.x",
+    "port": 1883,
+    "need_login": true,
+    "user": "wallpad",
+    "passwd": "CHANGE_ME",
+    "discovery": true,
+    "prefix": "sds"
+  },
+  "rs485": {
+    "max_retry": 20,
+    "early_response": 2,
+    "dump_time": 0,
+    "intercom_header": "A45A",
+    "intercom_delay": false,
+    "power_decimal": 0,
+    "gas_decimal": 2,
+    "water_decimal": 2
+  },
+  "log": {
+    "to_file": true,
+    "filename": "sds_wallpad.log",
+    "checksum": 20
+  }
+}
