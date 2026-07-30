@@ -1,0 +1,17 @@
+# 삼성 SDS 월패드 RS485-MQTT 중계 서버 systemd 서비스
+# setup.sh 가 __USER__ / __APP_DIR__ 을 실제 값으로 치환해 설치합니다.
+[Unit]
+Description=Samsung SDS Wallpad RS485-MQTT bridge (sds_wallpad)
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__APP_DIR__
+ExecStart=/usr/bin/python3 __APP_DIR__/sds_wallpad.py __APP_DIR__/options_standalone.json
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

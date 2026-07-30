@@ -1,134 +1,161 @@
-# 삼성 SDS 월패드 → Home Assistant 연동 (Galaxy S7 Edge 서버)
+# 삼성 EZON 월패드 → Home Assistant 연동 (라즈베리파이 3B+)
 
-갤럭시 S7 Edge + Termux를 24시간 RS485 브리지 서버로 사용하여, 삼성 SDS 월패드의
-RS485 신호를 MQTT로 변환해 Home Assistant에서 조명·난방·환기·가스밸브·에너지
-사용량 등을 제어/모니터링하는 프로젝트입니다.
+통신단자함의 삼성 SDS/EZON **SHN-3021XM** 홈게이트웨이 485_2 포트에
+**라즈베리파이 3B+ + USB to RS485 컨버터**를 직결하여, 24시간 동작하는
+RS485-MQTT 중계 서버를 구축하고 스마트폰 Home Assistant 앱으로
+조명·난방·엘리베이터·공동현관 문열기·초인종 알림을 사용하는 프로젝트입니다.
 
-기술명세서: `docs/Galaxy_S7Edge_SmartHome_Server_Specification_v2.pdf` 기반
-연동 엔진: [n-andflash/ha_addons — sds_wallpad](https://github.com/n-andflash/ha_addons) (standalone 모드)
+- 기준 문서: `docs/Samsung_Wallpad_HomeAssistant_PRD.pdf` (v1.0)
+- 연동 엔진: [n-andflash/ha_addons — sds_wallpad](https://github.com/n-andflash/ha_addons) (standalone 모드)
+- 이전 방식(갤럭시 S7 Edge + Termux)은 [`termux/README.md`](termux/README.md) 참고 (레거시)
+
+> **PRD와 달라진 점**: PRD에는 중계 서버가 Node.js + PM2로 되어 있으나, 실제
+> `sds_wallpad` 엔진은 **Python**(pyserial + paho-mqtt)입니다. 따라서 PRD의
+> `npm install` / PM2 절차 대신, 같은 목적(부팅 자동시작 + 크래시 자동 재시작)을
+> 라즈베리파이 표준 방식인 **systemd 서비스**로 구성했습니다. Node.js 설치가
+> 아예 필요 없어 더 가볍고 안정적입니다.
 
 ## 전체 구조
 
 ```
-[월패드 (삼성 SDS)]
-   │  RS485 (A+/B-/GND, 9600bps)   ※ 12V VCC 선은 절대 연결 금지
+[단자함: EZON SHN-3021XM 게이트웨이]
+   │ 485_2 포트 (RJ45, 485_1과 내부 병렬)
+   │   Pin 8 갈색      ──▶ RS485 컨버터 A+
+   │   Pin 7 갈색/흰색 ──▶ RS485 컨버터 B-
    ▼
-[USB to RS485 컨버터]
+[USB to RS485 컨버터 (딥스위치 RS485 위치)]
+   │ USB
    ▼
-[USB 2.0 멀티허브 (유선랜 + 외부전원 5V)]
-   ▼ OTG
-[갤럭시 S7 Edge / Termux]  ── sds_wallpad (standalone) ──▶ MQTT 발행/구독
-   │  유선랜 (고정 IP 예: 192.168.0.100)
+[라즈베리파이 3B+ — 단자함 내 상시 동작]
+   ├─ Raspberry Pi OS Lite (64-bit)
+   ├─ sds_wallpad (Python, systemd 자동 구동)
+   └─ Mosquitto MQTT 브로커
+   │ 유선 LAN
    ▼
-[공유기] ──▶ [Home Assistant + Mosquitto broker]
-                └─ MQTT discovery로 기기 자동 등록 → 대시보드/자동화에서 제어
+[공유기] ──▶ [Home Assistant] ──▶ [스마트폰 HA Companion 앱]
+                                    ├─ 조명/난방/엘리베이터/문열기 대시보드
+                                    └─ 공동현관/초인종 푸시 알림
 ```
 
-## 진행 순서 (뭐부터 해야 하나)
+## 자재 명세 (BOM)
 
-| 단계 | 내용 | 소요물 |
-|------|------|--------|
-| 1 | **Home Assistant 쪽 준비** — Mosquitto broker 애드온 설치 + MQTT 통합 구성 (하드웨어 없이 지금 바로 가능) | HA 인스턴스 |
-| 2 | **하드웨어 결선** — 분배 커플러로 월패드 신호선 분기 → 테스터기로 전압 계측 → A+/B-/GND 결선, **12V VCC는 절연테이프로 마감** | 커플러, 테스터기, RS485 컨버터 |
-| 3 | **S7 Edge 소프트웨어** — F-Droid에서 Termux 설치 → `termux/setup.sh` 실행 | S7 Edge, OTG 허브 |
-| 4 | **설정 및 구동** — `options_standalone.json`에 시리얼 경로·MQTT 정보 입력 → 실행 → HA에서 `sds_wallpad` 기기 자동 등록 확인 | — |
-| 5 | **상시 운영 안정화** — 공유기에서 고정 IP 지정, wake-lock, 부팅 자동시작, 배터리 충전 제한(80~85%) | — |
-
-각 단계 상세는 아래 및 `docs/troubleshooting.md` 참고.
-
----
-
-## 1단계: Home Assistant 준비
-
-1. **Mosquitto broker 설치**: 설정 → 애드온 → 애드온 스토어 → "Mosquitto broker" 설치.
-   Configuration에 로그인 계정 추가:
-   ```yaml
-   logins:
-     - username: wallpad
-       password: <원하는_비밀번호>
-   ```
-2. **MQTT 통합 구성요소 추가**: 설정 → 기기 및 서비스 → 통합구성요소 추가 → "MQTT"
-   → 브로커 주소(HA IP), 위에서 만든 계정 입력.
-3. MQTT 통합 옵션에서 **"새로 추가된 구성요소를 활성화(discovery)"가 켜져 있는지 확인**
-   — sds_wallpad는 MQTT discovery로 기기를 자동 등록하므로 YAML 수정이 필요 없습니다.
-
-## 2단계: 하드웨어 결선
-
-분배 커플러(Coms CP107 등)로 월패드 신호선을 분기한 뒤, **테스터기로 GND 대비 전압을
-계측**해서 아래 표에 따라 RS485 컨버터 터미널에 체결합니다.
-
-| 전압 계측 범위 (GND 대비) | 역할 | 컨버터 단자 |
+| 품목 | 사양 | 비고 |
 |---|---|---|
-| 3.0V ~ 4.5V 요동 | RS-485 A (+) | A+ |
-| 1.5V ~ 2.5V 요동 | RS-485 B (−) | B− |
-| 0V 기준 전위 | GND | GND |
-| **12V~15V 고정** | **전원선 (VCC)** | **⚠️ 절대 연결 금지 — 절연테이프 마감** |
+| 중계 서버 | Raspberry Pi 3B+ (RAM 1GB, 온보드 LAN) | 내장 RJ45 + USB 4포트로 허브 불필요 |
+| 저장 매체 | MicroSD 16GB 이상, Class 10 | Raspberry Pi OS Lite 64-bit |
+| 통신 컨버터 | Coms USB to RS485/RS232 | **딥스위치 [RS485] 위치 필수** |
+| 연결 케이블 | UTP 랜선 (한쪽 RJ45, 한쪽 탈피) | 갈색(A+), 갈색/흰색(B-) 2선만 사용 |
+| 전원 | 5V 2.5~3A Micro USB 어댑터 | 단자함 내 멀티탭 상시 연결 |
 
-> ⚠️ 12V VCC를 컨버터/허브에 연결하면 스마트폰과 허브 회로가 즉시 파손됩니다.
+## 단계 1: MicroSD OS 세팅 (PC 작업)
 
-전원 구성: 멀티허브의 외부 전원 포트에 5V 충전기를 연결하면 S7 Edge 충전과
-USB 데이터 통신(RS485 + 이더넷)이 동시에 동작합니다(OTG 패스스루).
+1. [Raspberry Pi Imager](https://www.raspberrypi.com/software/) 실행
+   → Device: **Raspberry Pi 3** → OS: **Raspberry Pi OS Lite (64-bit)**
+2. **[Edit Settings]** (OS 맞춤 설정):
+   - 사용자 이름 `pi` / 비밀번호 설정
+   - Timezone: `Asia/Seoul`, Keyboard: `us`
+   - **[Services] 탭: SSH 활성화 (비밀번호 인증)**
+3. 쓰기/검증 완료 후 분리 → 라즈베리파이에 장착
 
-## 3단계: S7 Edge 소프트웨어 설치
+## 단계 2: RS485 케이블 제작 및 결선
 
-1. 스마트폰 브라우저로 [F-Droid](https://f-droid.org) 접속 → **Termux** APK 설치
-   (플레이스토어 버전은 오류가 있으므로 사용 금지).
-2. 같은 방법으로 **Termux:Boot**(부팅 자동시작), **Termux:API**(선택) 설치.
-3. Termux 실행 후 이 저장소의 설치 스크립트 실행:
-   ```sh
-   pkg install -y curl
-   curl -fsSL https://raw.githubusercontent.com/nsy1217/wallpad/main/termux/setup.sh | bash
-   ```
-   (또는 저장소를 clone 후 `bash termux/setup.sh`)
+1. UTP 랜선 한쪽 겉피복을 벗기고 **갈색(Pin 8)**, **갈색/흰색(Pin 7)** 두 선만
+   약 0.5cm 탈피. 나머지 6개 속선은 짧게 잘라 절연테이프로 마감.
+2. 컨버터 터미널에 나사 고정:
+   - 갈색 → **A+ (TXD)**
+   - 갈색/흰색 → **B- (RXD)**
+   - 컨버터 딥스위치가 **[RS485]** 쪽인지 확인
+3. 랜선의 RJ45 잭을 게이트웨이 **485_2 포트**에 딸깍 소리 나게 삽입
+   (485_1과 내부 병렬이라 기존 배선은 건드리지 않음)
+4. 컨버터 USB를 라즈베리파이 USB 포트에, 유선 랜선과 전원 연결
 
-스크립트가 하는 일: 패키지 설치 → `n-andflash/ha_addons` clone →
-`run_standalone.sh` 1차 실행으로 `options_standalone.json` 생성 →
-이 저장소의 템플릿/자동시작 스크립트 배치.
+> A+/B-를 반대로 꽂아도 파손되지는 않습니다. 신호가 안 읽히면 두 선을 서로
+> 바꿔보세요.
 
-## 4단계: 설정 및 구동
+## 단계 3: 라즈베리파이 소프트웨어 설치 (원커맨드)
 
-`~/ha_addons/sds_wallpad/options_standalone.json` 에서 최소 아래 항목을 수정합니다
-(템플릿: `termux/options_standalone.json`):
+공유기 관리 페이지에서 라즈베리파이 IP 확인 후 PC에서 SSH 접속:
 
-```json
-{
-  "serial_mode": "serial",
-  "serial": { "port": "/dev/ttyUSB0", "baudrate": 9600 },
-  "mqtt": { "server": "홈어시스턴트_IP", "port": 1883, "user": "wallpad", "passwd": "비밀번호" }
-}
-```
-
-- 장치가 인식되지 않으면 `/dev/ttyUSB0` → `/dev/ttyACM0` 로 변경해봅니다.
-- **비루팅 기기에서 `/dev/ttyUSB0` 접근이 안 될 수 있습니다** — 이 경우
-  `docs/troubleshooting.md`의 "시리얼 포트 접근" 항목을 참고하세요 (termux-usb 프록시
-  또는 EW11 socket 모드 대안).
-
-구동:
 ```sh
-bash ~/wallpad/termux/start_wallpad.sh
+ssh pi@192.168.0.XX
 ```
 
-정상 동작 시 로그에 월패드 패킷 파싱 내용이 출력되고, HA의
-설정 → 기기 및 서비스 → MQTT 에 **sds_wallpad 기기가 자동 생성**됩니다.
+접속 후 아래 두 줄 실행 — 나머지는 스크립트가 전부 처리합니다:
 
-## 5단계: 상시 운영 안정화
+```sh
+git clone https://github.com/nsy1217/wallpad.git
+bash wallpad/raspberrypi/setup.sh
+```
 
-- **고정 IP**: S7 Edge 설정 → 연결 → 기타 연결 설정 → 이더넷에서 IP 확인 후,
-  공유기 관리 페이지(ipTIME: 192.168.0.1 → 고급 설정 → 네트워크 관리 → 내부 네트워크
-  설정)에서 MAC 주소 수동 등록으로 고정 IP(예: 192.168.0.100) 지정.
-- **자동시작**: Termux:Boot 설치 후 재부팅 1회 — `setup.sh`가 `~/.termux/boot/`에
-  시작 스크립트를 배치해 둡니다. wake-lock도 자동 획득합니다.
-- **배터리 보호**: 케이스 제거 후 단자함 내 공중 거치, 충전 제한(80~85%) 옵션 활성화
-  (스웰링 방지).
+스크립트가 하는 일:
+패키지 설치 → 시리얼 권한(dialout) → **Mosquitto 브로커 설정**(계정 `wallpad`,
+비밀번호는 실행 중 입력) → `sds_wallpad` 엔진 다운로드 → 설정 파일 자동 생성
+→ **systemd 서비스 등록**(부팅 자동시작 + 크래시 자동 재시작).
+
+설치 후 확인:
+
+```sh
+bash wallpad/raspberrypi/check_rs485.sh   # 결선 확인 — 패킷 덤프가 흐르면 정상
+journalctl -u sds_wallpad -f              # 중계 서버 실시간 로그
+```
+
+설정 변경이 필요하면 `~/ha_addons/sds_wallpad/options_standalone.json` 수정 후
+`sudo systemctl restart sds_wallpad`. 주요 항목:
+
+| 항목 | 기본값 | 설명 |
+|---|---|---|
+| `serial.port` | `/dev/ttyUSB0` | 인식 안 되면 `/dev/ttyACM0` 시도 |
+| `wallpad_mode` | `on` | 조명/난방/환기 등 기본 장치 연동 |
+| `intercom_mode` | `on` | 공동현관/현관 초인종 감지 + 문열기 |
+| `entrance_mode` | `minimal` | 엘리베이터 호출. 성공률 낮으면 [설정 가이드](https://github.com/n-andflash/ha_addons/tree/master/sds_wallpad#entrance_mode-off--minimal--full) 참고해 `full` 전환(기존 현관 스위치 분리 필요) |
+
+## 단계 4: Home Assistant 연동
+
+이미 사용 중인 HA가 있다면 바로 진행하세요.
+**HA가 아직 없다면** 라즈베리파이 한 대로 겸용 운영이 가능합니다:
+`bash wallpad/raspberrypi/install_homeassistant.sh` (Docker 기반, 선택 사항)
+
+1. HA에서 **설정 → 기기 및 서비스 → 통합구성요소 추가 → MQTT**
+   - 브로커: **라즈베리파이 IP**, 포트 1883
+   - 계정: `wallpad` / setup.sh에서 설정한 비밀번호
+2. 잠시 후 MQTT discovery로 기기가 자동 등록됩니다:
+   조명 스위치, 난방 온도조절기, 엘리베이터 호출, 공동현관/현관 문열기,
+   초인종 센서, 에너지 사용량 등
+3. 스마트폰에 **Home Assistant Companion** 앱 설치 → HA 주소로 로그인
+4. 푸시 알림 자동화 등록: [`homeassistant/automations_example.yaml`](homeassistant/automations_example.yaml)
+   - 공동현관 호출 시 팝업 알림 + **"문열기" 버튼으로 원격 개방**
+   - 세대 현관 초인종 알림
+   - 주차 입차 알림은 단지별 패킷 분석이 필요합니다 (파일 내 안내 참고)
+
+## 단계 5: 외부 접속 (선택)
+
+집 밖에서도 제어/알림을 받으려면 둘 중 하나를 권장합니다 (포트포워딩 비권장):
+
+- **Home Assistant Cloud (Nabu Casa)**: 유료, 설정 → Home Assistant Cloud에서
+  가입만 하면 끝. 가장 간단.
+- **Tailscale VPN**: 무료. 라즈베리파이(또는 HA)와 스마트폰에 Tailscale 설치 후
+  같은 tailnet으로 묶고, HA 앱의 외부 주소에 Tailscale IP 입력.
+
+## 운영 팁
+
+- **고정 IP**: 공유기 관리 페이지에서 라즈베리파이 MAC 주소로 IP를 수동 할당해
+  두세요 (IP가 바뀌면 HA의 MQTT 연결이 끊어집니다).
+- 서비스 관리: `sudo systemctl status|restart|stop sds_wallpad`
+- 문제 발생 시: [`docs/troubleshooting.md`](docs/troubleshooting.md)
 
 ## 저장소 구성
 
 ```
-termux/
-  setup.sh                  # Termux 원커맨드 설치 스크립트
-  start_wallpad.sh          # wake-lock + 엔진 실행 (죽으면 자동 재시작)
-  options_standalone.json   # 설정 템플릿
-  boot/start-wallpad.sh     # Termux:Boot 자동시작 스크립트
+raspberrypi/
+  setup.sh                   # 원커맨드 설치 스크립트 (라즈베리파이에서 실행)
+  options_standalone.json    # sds_wallpad 설정 템플릿
+  sds_wallpad.service        # systemd 서비스 템플릿
+  check_rs485.sh             # RS485 결선/신호 진단
+  install_homeassistant.sh   # (선택) HA Container 겸용 설치
+homeassistant/
+  automations_example.yaml   # 공동현관/초인종 푸시 알림 + 원격 문열기 자동화
 docs/
-  troubleshooting.md        # 문제 해결 (시리얼 접근 권한, MQTT, 패킷 덤프 등)
+  Samsung_Wallpad_HomeAssistant_PRD.pdf   # 기준 문서
+  troubleshooting.md         # 문제 해결 가이드
+termux/                      # (레거시) 갤럭시 S7 Edge + Termux 방식
 ```

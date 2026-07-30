@@ -1,78 +1,113 @@
-# 문제 해결 가이드
+# 문제 해결 가이드 (라즈베리파이 3B+)
 
-## 1. 시리얼 포트 접근 (`/dev/ttyUSB0` 이 없거나 Permission denied)
+증상별로 순서대로 확인하세요. 서비스 로그 확인이 기본입니다:
 
-안드로이드에서 가장 흔히 막히는 지점입니다. 상황별로 순서대로 시도하세요.
-
-### 1-1. 장치 인식 확인
 ```sh
-ls /dev/ttyUSB* /dev/ttyACM* 2>/dev/null
+journalctl -u sds_wallpad -f        # 실시간 로그
+sudo systemctl status sds_wallpad   # 서비스 상태
 ```
-- `/dev/ttyACM0` 으로 잡히는 컨버터(CH340 아닌 CDC 계열)가 있으므로,
-  보이면 `options_standalone.json`의 `serial.port`를 그 경로로 수정합니다.
-- 아무것도 안 보이면: OTG 젠더 ↔ 허브 ↔ 컨버터 연결 순서와 허브 외부 전원(5V)
-  연결 여부를 확인하고, 다른 USB 포트에 컨버터를 꽂아봅니다.
 
-### 1-2. 비루팅 기기에서 Permission denied 가 나는 경우
-비루팅 안드로이드는 일반 앱(Termux)이 `/dev/ttyUSB0`을 직접 열 수 없는 경우가
-많습니다. 선택지는 세 가지입니다.
+## 1. 월패드 신호가 읽히지 않음 (로그 무응답)
 
-1. **루팅된 기기라면**: `su` 후 `chmod 666 /dev/ttyUSB0` (부팅 시마다 필요 —
-   Magisk 부팅 스크립트로 등록).
-2. **termux-usb 프록시 (비루팅)**: Termux:API의 `termux-usb`로 안드로이드 USB
-   권한 팝업을 통해 장치 파일 디스크립터를 얻는 방식입니다.
+PRD 트러블슈팅 표의 1번 항목입니다.
+
+1. **결선 진단 스크립트 실행**:
    ```sh
-   pkg install termux-api
-   termux-usb -l                  # 장치 목록 확인
-   termux-usb -r /dev/bus/usb/001/002   # 권한 요청 (팝업 승인)
+   bash wallpad/raspberrypi/check_rs485.sh
    ```
-   이후 pyserial이 직접 열 수 없으므로, usb 시리얼 브리지(예: `termux-usb -e`로
-   fd를 넘겨받는 소켓 브리지)를 거쳐 socket 모드로 연결해야 합니다.
-3. **가장 간단한 우회 — EW11 (RS485-WiFi) 사용**: USB 시리얼을 아예 쓰지 않고
-   EW11을 월패드 신호선에 직결한 뒤 `serial_mode: "socket"` + EW11 IP/포트(8899)로
-   설정합니다. 단, 타이밍 제어가 필요한 일부 기능(엘리베이터 호출 등)은 제한될 수
-   있습니다.
+   패킷 덤프(`a15a`, `ac..`, `b0..` 등 반복)가 보이면 결선은 정상입니다.
+2. 아무것도 안 나오면 **A+/B- 선을 서로 바꿔** 연결해봅니다
+   (반대로 물려도 파손되지 않습니다).
+3. 컨버터 **딥스위치가 [RS485] 위치**인지 확인.
+4. 게이트웨이 **485_2 포트**에 RJ45가 완전히 꽂혔는지 확인.
+5. 덤프는 나오는데 체크섬 오류가 반복되면 `options_standalone.json`의
+   baudrate(9600) / parity("E") 확인.
 
-## 2. MQTT 연결 실패
+## 2. `/dev/ttyUSB0` 이 없거나 Permission denied
 
-- Termux에서 브로커 연결 확인:
+- 장치 인식 확인:
   ```sh
-  ping -c 3 <HA_IP>
+  ls /dev/ttyUSB* /dev/ttyACM*
   ```
-- Mosquitto 애드온 로그에서 로그인 실패 여부 확인 (계정/비밀번호 오타).
-- `mqtt.need_login`이 `true`인지, HA의 MQTT 통합에 같은 브로커가 잡혀 있는지 확인.
-- 포트 1883이 맞는지 (TLS 사용 시 8883).
+  `/dev/ttyACM0` 으로 잡히면 `options_standalone.json`의 `serial.port`를 수정 후
+  `sudo systemctl restart sds_wallpad`.
+- 아무것도 없으면 컨버터를 다른 USB 포트에 꽂아보고, `dmesg | tail`로 인식
+  메시지(ch341/cp210x 등)를 확인.
+- **Permission denied**: dialout 그룹 권한은 재로그인 후 적용됩니다.
+  setup.sh 실행 후 한 번 로그아웃했다가 다시 SSH 접속(또는 재부팅)하세요.
+  ```sh
+  groups        # dialout 이 포함되어 있어야 함
+  ```
 
-## 3. 기기가 HA에 자동 등록되지 않음
+## 3. 서비스가 자꾸 죽거나 부팅 후 안 뜸
 
-- MQTT 통합 옵션에서 **"새로 추가된 구성요소를 활성화"(discovery)** 가 켜져 있는지 확인.
-- `options_standalone.json`의 `mqtt.discovery: true` 확인.
-- 엔진 로그(`sds_wallpad.log`)에 월패드 패킷 파싱 내용이 나오는지 확인 —
-  패킷이 전혀 없으면 결선(A+/B− 반대 연결 포함)을 의심.
+PRD 표의 "PM2 프로세스 중단" 항목에 해당합니다. 이 구성은 PM2 대신 systemd를
+사용하므로 아래로 확인합니다:
 
-## 4. 패킷이 수신되지 않거나 깨짐
+```sh
+sudo systemctl is-enabled sds_wallpad   # enabled 여야 부팅 자동시작
+sudo systemctl enable sds_wallpad       # 아니라면 등록
+journalctl -u sds_wallpad -b            # 이번 부팅의 전체 로그
+```
 
-- A+/B−를 서로 바꿔 연결해봅니다 (반대로 물려도 파손되지는 않음).
-- GND 연결 여부 확인 (3선 결선 필수).
-- `rs485.dump_time`을 30 정도로 설정 후 재실행하면 원시 패킷 덤프가 로그에 출력됩니다.
-  체크섬 오류가 계속되면 baudrate(9600)와 parity(E) 확인.
-- 명령은 전송되는데 간헐적으로 무시되면 `rs485.early_response` 값을 0~3 사이에서
-  조정합니다.
+크래시 시 5초 후 자동 재시작되도록 설정되어 있습니다. 반복 크래시라면 로그의
+마지막 에러(시리얼 포트 없음, MQTT 인증 실패 등)를 확인하세요.
 
-## 5. 서버가 자꾸 죽거나 밤에 멈춤
+## 4. MQTT 연결 실패 / HA에 기기가 안 생김
 
-- `termux-wake-lock`이 걸려 있는지 확인 (`start_wallpad.sh`가 자동 획득).
-- 안드로이드 설정 → 배터리 → Termux 앱을 **절전 예외(최적화 제외)** 로 등록.
-- Termux:Boot가 설치되어 있고 설치 후 재부팅을 1회 했는지 확인.
-- 로그 확인: `tail -f ~/wallpad_run.log`
+- 브로커 동작 확인 (라즈베리파이에서):
+  ```sh
+  sudo systemctl status mosquitto
+  mosquitto_sub -h 127.0.0.1 -u wallpad -P '비밀번호' -t 'sds/#' -v
+  ```
+  월패드 상태 토픽이 흘러나오면 중계는 정상 — HA 쪽 설정 문제입니다.
+- HA의 MQTT 통합에 **라즈베리파이 IP**와 `wallpad` 계정이 정확히 입력됐는지,
+  discovery(새 구성요소 자동 추가)가 켜져 있는지 확인.
+- 계정 오류 시 비밀번호 재설정:
+  ```sh
+  sudo mosquitto_passwd -b /etc/mosquitto/passwd wallpad '새비밀번호'
+  sudo systemctl restart mosquitto
+  # options_standalone.json 의 mqtt.passwd 도 같이 수정 후
+  sudo systemctl restart sds_wallpad
+  ```
 
-## 6. 12V VCC 관련 (중요)
+## 5. 공동현관/초인종/문열기가 동작하지 않음
 
-계측 시 12~15V 고정 전압이 나오는 선은 월패드 전원선입니다. 컨버터/허브에 연결하는
-순간 기기가 파손됩니다. 절연테이프로 마감하고 어떤 단자에도 연결하지 마세요.
+- `intercom_mode: "on"` 상태에서, 평상시 RS485 덤프에 `A15A`~`A65A` 중 하나가
+  보여야 합니다. 기본값은 `A45A` — 다르게 보이면 `rs485.intercom_header`를
+  실제 값으로 수정하세요.
+- 공동현관 문열기 스위치는 **초인종이 울린 동안에만 활성화**됩니다
+  (평소에는 "사용 불가"로 표시되는 것이 정상).
+- 통화 시작 직후 문열림이 무시되면 `rs485.intercom_delay: true` 설정.
+
+## 6. 엘리베이터 호출이 실패하거나 오래 걸림
+
+- `entrance_mode: "minimal"`은 기존 현관 스위치를 그대로 둔 채 끼어드는
+  방식이라 성공률이 낮고 수십 초 걸릴 수 있습니다 (`max_retry` 조정 가능).
+- 확실하게 하려면 기존 현관 스위치(일괄소등/가스차단 스위치)의 RS485 연결을
+  분리하고 `entrance_mode: "full"`로 변경합니다. 디스플레이 달린 신형
+  스위치면 `"new"`. 상세: [업스트림 설정 가이드](https://github.com/n-andflash/ha_addons/tree/master/sds_wallpad#entrance_mode-off--minimal--full)
+- 명령이 간헐적으로 무시되면 `rs485.early_response`를 0~3 사이에서 조정.
+
+## 7. 외부에서 HA 접속 불가
+
+PRD 표의 3번 항목 — 포트포워딩 대신 아래를 권장합니다:
+
+- **Home Assistant Cloud (Nabu Casa)**: HA 설정 → Home Assistant Cloud 가입.
+- **Tailscale**: 라즈베리파이(HA 겸용 시)와 폰에 설치:
+  ```sh
+  curl -fsSL https://tailscale.com/install.sh | sh
+  sudo tailscale up
+  ```
+  HA Companion 앱의 외부 URL에 `http://<Tailscale IP>:8123` 입력.
+
+## 8. 원시 패킷 덤프 (주차 알림 등 미지원 기능 분석)
+
+`options_standalone.json`에서 `rs485.dump_time: 60` 설정 후 재시작하면 60초간
+원시 패킷이 로그에 기록됩니다. 분석이 끝나면 0으로 되돌리세요.
 
 ## 추가 지원
 
 - 업스트림 이슈: https://github.com/n-andflash/ha_addons/issues
-  (로그 파일 `sds_wallpad.log`와 설정 내용(비밀번호 제외) 첨부)
+  (로그 파일과 설정 내용(비밀번호 제외) 첨부)
 - 한국 HA 커뮤니티: https://cafe.naver.com/koreassistant
